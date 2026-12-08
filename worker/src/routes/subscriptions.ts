@@ -10,7 +10,7 @@ import { buildGenerateOptionsFromConfig, getEffectiveTestOptions } from "@subboo
 import { buildProxyProvidersFromConfig } from "@subboost/core/subscription/proxy-providers";
 import { buildSubscriptionResponseHeaders } from "@subboost/server-core/subscription/response-headers";
 import {
-  buildManualRefreshFailureResponse, buildManualRefreshSuccessResponseBody,
+  buildDuplicateSubscriptionInput, buildManualRefreshFailureResponse, buildManualRefreshSuccessResponseBody,
   createResetSubscriptionAutoUpdateState, normalizeSubscriptionConfigForPersistence,
   normalizeSubscriptionInfoForPersistence, normalizeSubscriptionName, normalizeSubscriptionUrlList,
   serializeSubscriptionDetailData, serializeSubscriptionSummaryData, validateSubscriptionNodeList,
@@ -219,15 +219,12 @@ function storageLimit(c: RouteContext) {
   return c.json({ error: new SubscriptionStorageLimitError().message, code: "SUBSCRIPTION_STORAGE_LIMIT" }, 413);
 }
 
-async function saveFromRequest(c: RouteContext, ownerId: string, row?: SubscriptionRow) {
-  const parsed = await parseBody(c, SUBSCRIPTION_BODY_LIMIT);
-  if (parsed instanceof Response) return parsed;
-  if (!isRecord(parsed.value)) return c.json({ error: "Invalid JSON body.", code: "BAD_REQUEST" }, 400);
+async function saveSubscription(c: RouteContext, ownerId: string, body: Record<string, unknown>, row?: SubscriptionRow) {
   const key = getEncryptionKey(c.env)!; // 所有管理路由已通过 withCurrentAdmin 的密钥检查。
   const existing = row && readSubscriptionSecrets(row, key);
   let fields: ReturnType<typeof prepareSave>;
   try {
-    fields = prepareSave(parsed.value, row, existing);
+    fields = prepareSave(body, row, existing);
   } catch (error) {
     return c.json({ error: error instanceof Error ? error.message : "Invalid subscription.", code: "BAD_REQUEST" }, 400);
   }
@@ -244,6 +241,13 @@ async function saveFromRequest(c: RouteContext, ownerId: string, row?: Subscript
     if (!(error instanceof SubscriptionStorageLimitError)) throw error;
     return storageLimit(c);
   }
+}
+
+async function saveFromRequest(c: RouteContext, ownerId: string, row?: SubscriptionRow) {
+  const parsed = await parseBody(c, SUBSCRIPTION_BODY_LIMIT);
+  if (parsed instanceof Response) return parsed;
+  if (!isRecord(parsed.value)) return c.json({ error: "Invalid JSON body.", code: "BAD_REQUEST" }, 400);
+  return saveSubscription(c, ownerId, parsed.value, row);
 }
 
 /** 挂在 `/api` 下；覆盖 `/subscriptions`、`/source-import` 和 `/settings/source-import`。 */
@@ -298,7 +302,15 @@ export const subscriptionRoutes = new Hono<WorkerApp>()
     c.header("Cache-Control", "no-store");
     return c.json({ subscriptions: rows.map((row) => serialize(c, row, key)) });
   }))
-  .post("/subscriptions", (c) => withCurrentAdmin(c, (admin) => saveFromRequest(c, admin.id)))
+  .post("/subscriptions", (c) => withCurrentAdmin(c, async (admin) => {
+    const duplicateId = new URL(c.req.url).searchParams.get("duplicate");
+    if (duplicateId === null) return saveFromRequest(c, admin.id);
+    const source = await readSubscription(c.env.DB, admin.id, duplicateId);
+    if (!source) return c.json(notFound, 404);
+    const secrets = readSubscriptionSecrets(source, getEncryptionKey(c.env)!);
+    // 走普通创建流程，继承容量校验，但不继承版本、令牌或刷新状态。
+    return saveSubscription(c, admin.id, buildDuplicateSubscriptionInput(source, secrets));
+  }))
   .get("/subscriptions/:token/config.yaml", (c) => downloadYaml(c, c.req.param("token")))
   .get("/subscriptions/:id", (c) => withCurrentAdmin(c, async (admin) => {
     const row = await readSubscription(c.env.DB, admin.id, c.req.param("id"));

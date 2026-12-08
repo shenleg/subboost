@@ -1,4 +1,5 @@
 // 通过 Worker 顶层 HTTP 入口验证规则目录与内容识别契约。
+import { zstdCompressSync } from "node:zlib";
 import { expect, it, vi } from "vitest";
 import { createWorkerFixture } from "./fixture";
 
@@ -169,6 +170,31 @@ it("仅允许管理员识别规则，且不会把规则正文返回给客户端"
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   await expect(response.json()).resolves.toEqual({ path: url, name: "domains", behavior: "domain", format: "yaml" });
   expect(fetch.mock.calls.map(([input]) => input)).toEqual([url]);
+});
+
+/** 不依赖 geoip/geosite 目录名，识别压缩头内的行为；文本伪装成 MRS 不能通过。 */
+it("从受限抓取返回的二进制正文识别 MRS 类型", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === "/invalid.mrs") return new Response("not compressed");
+    const behavior = pathname === "/networks.MRS" ? 1 : 0;
+    const bytes = Buffer.from([0x4d, 0x52, 0x53, 1, behavior]);
+    return new Response(new Uint8Array(zstdCompressSync(bytes)));
+  });
+  await using fixture = await createWorkerFixture({ bindings: { fetch, ENCRYPTION_KEY: "fixture-encryption-key" } });
+  const headers = { Cookie: await setupCookie(fixture) };
+  for (const [name, path, behavior] of [["domains", "domains.mrs", "domain"], ["networks", "networks.MRS", "ipcidr"]]) {
+    const url = `https://rules.example.test/${path}?version=1`;
+    const response = await fixture.request(detectPath, { method: "POST", body: JSON.stringify({ url }), headers });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    await expect(response.json()).resolves.toEqual({ path: url, name, format: "mrs", behavior });
+  }
+  const bad = await fixture.request(detectPath, {
+    method: "POST", body: JSON.stringify({ url: "https://rules.example.test/invalid.mrs" }), headers,
+  });
+  expect(bad.status).toBe(422);
+  await expect(bad.json()).resolves.toMatchObject({ code: "UNSUPPORTED_RULE_CONTENT" });
 });
 
 /** 识别不绕过共享请求体限制或 Worker 出站限制，也不会泄漏回源错误细节。 */

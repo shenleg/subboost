@@ -1,3 +1,4 @@
+// 验证原版订阅 HTTP 处理器的响应及管理员边界。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createSubscriptionResponse,
@@ -13,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   apiError: vi.fn(),
   createSubscription: vi.fn(),
   deleteSubscription: vi.fn(),
+  duplicateSubscription: vi.fn(),
   getSubscription: vi.fn(),
   json: vi.fn(),
   jsonBodyError: vi.fn(),
@@ -34,6 +36,7 @@ vi.mock("@local/lib/http", () => ({
 vi.mock("@local/lib/subscription-service", () => ({
   createSubscription: mocks.createSubscription,
   deleteSubscription: mocks.deleteSubscription,
+  duplicateSubscription: mocks.duplicateSubscription,
   getSubscription: mocks.getSubscription,
   listSubscriptions: mocks.listSubscriptions,
   refreshSubscription: mocks.refreshSubscription,
@@ -107,6 +110,20 @@ describe("local subscription route handlers", () => {
     });
   });
 
+  it("duplicates an existing subscription for the current admin without a request body", async () => {
+    const request = new Request("http://127.0.0.1/api/subscriptions?duplicate=sub-1", { method: "POST" });
+    mocks.duplicateSubscription.mockResolvedValueOnce({ id: "sub-2" });
+    await expect(createSubscriptionResponse(request)).resolves.toEqual({
+      body: { subscription: { id: "sub-2" } }, status: 201,
+    });
+    expect(mocks.duplicateSubscription).toHaveBeenCalledWith("admin-1", "sub-1");
+
+    mocks.duplicateSubscription.mockResolvedValueOnce(null);
+    await expect(createSubscriptionResponse(request)).resolves.toEqual({
+      message: "Subscription not found.", code: "NOT_FOUND", status: 404,
+    });
+  });
+
   it("updates subscriptions and validates JSON body shape", async () => {
     mocks.readJsonBody.mockResolvedValueOnce({ ok: true, value: [] });
     await expect(updateSubscriptionResponse(request, "sub-1")).resolves.toEqual({
@@ -136,6 +153,19 @@ describe("local subscription route handlers", () => {
       message: "Unable to update subscription.",
       code: "BAD_REQUEST",
       status: 400,
+    });
+  });
+
+  /** 更新与创建保持一致：坏请求不保存，已知的校验错误可读地返回。 */
+  it("rejects a malformed update without saving and reports an invalid name", async () => {
+    mocks.readJsonBody.mockResolvedValueOnce({ ok: false, reason: "invalid_json" });
+    await expect(updateSubscriptionResponse(request, "sub-1")).resolves.toMatchObject({ code: "BAD_REQUEST", status: 400 });
+    expect(mocks.updateSubscription).not.toHaveBeenCalled();
+
+    mocks.readJsonBody.mockResolvedValueOnce({ ok: true, value: { name: "" } });
+    mocks.updateSubscription.mockRejectedValueOnce(new Error("Name required"));
+    await expect(updateSubscriptionResponse(request, "sub-1")).resolves.toEqual({
+      message: "Name required", code: "BAD_REQUEST", status: 400,
     });
   });
 

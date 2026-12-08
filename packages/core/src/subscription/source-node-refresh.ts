@@ -2,6 +2,7 @@
 import { formatNodeNameFromTemplate } from "../node-name-template";
 import { buildNodeContentKey, buildScopedNodeIdentityKey, type NodeContentKeyOptions } from "../node-identity";
 import { stripImportedNodeControlFields } from "./imported-node-controls";
+import { isSubscriptionInfoNodeName } from "./info-node-name";
 import {
   getNodeOriginName,
   getNodeSourceIds,
@@ -197,20 +198,59 @@ export function mergeParsedSourceNodes(
     freshByOrigin.set(origin, list);
   }
 
+  const getOriginsByFingerprint = (scope?: NodeContentKeyOptions) => {
+    let origins = originByFingerprint.get(scope);
+    if (!origins) {
+      origins = new Map();
+      for (const fresh of freshOrdered) {
+        mergeUnique(origins, buildNodeContentKey(fresh, scope), originOf(fresh));
+      }
+      originByFingerprint.set(scope, origins);
+    }
+    return origins;
+  };
+
+  const connectionSplitOrigins = new Map<string, string>();
+  const reservedSplitOrigins = new Set<string>();
+  let splitOriginsResolved = false;
+  const resolveConnectionSplits = () => {
+    if (splitOriginsResolved || !smartNodeMatchingEnabled || treatAsNewSource) return;
+    splitOriginsResolved = true;
+    // 原名仍在的热路径无需建立指纹。首次走到后备匹配时才检查上游新增的连接别名。
+    const exactOrigins = getOriginsByFingerprint();
+    if (![...exactOrigins.values()].includes(null)) return;
+
+    const storedByContent = new Map<string, ParsedNode | null>();
+    const storedOrigins = new Set<string>();
+    for (const node of stateNodes) {
+      const sourceIds = getNodeSourceIds(node);
+      if (sourceIds.length > 0 && !sourceIds.includes(sourceId)) continue;
+      storedOrigins.add(originOf(node));
+      storedOrigins.add(node.name.trim());
+      const key = buildNodeContentKey(node);
+      storedByContent.set(key, storedByContent.has(key) || sourceIds.length !== 1 ? null : node);
+    }
+
+    for (const node of freshOrdered) {
+      const key = buildNodeContentKey(node);
+      // 旧导入每个连接只保留一个名称；只把唯一的旧绑定迁到第一个可用的精确匹配别名。
+      if (exactOrigins.get(key) !== null || connectionSplitOrigins.has(key)) continue;
+      const stored = storedByContent.get(key);
+      const origin = originOf(node);
+      if (!stored || freshOriginNames.has(originOf(stored)) || freshOriginNames.has(stored.name.trim())) continue;
+      if (isSubscriptionInfoNodeName(origin) || isSubscriptionInfoNodeName(originOf(stored))) continue;
+      if (storedOrigins.has(origin) || freshByOrigin.get(origin)?.length !== 1) continue;
+      connectionSplitOrigins.set(key, origin);
+      reservedSplitOrigins.add(origin);
+    }
+  };
+
   const inferMatchingOriginName = (node: ParsedNode): string | null => {
     if (!smartNodeMatchingEnabled) return null;
 
-    // 原名仍在时无需模糊匹配。只有走到某一级后备规则时，才为整批新节点构建该级指纹。
+    // 只有走到某一级后备规则时，才为整批新节点构建该级指纹。
     for (const scope of ORIGIN_FINGERPRINT_SCOPES) {
-      let origins = originByFingerprint.get(scope);
-      if (!origins) {
-        origins = new Map();
-        for (const fresh of freshOrdered) {
-          mergeUnique(origins, buildNodeContentKey(fresh, scope), originOf(fresh));
-        }
-        originByFingerprint.set(scope, origins);
-      }
-      const inferred = origins.get(buildNodeContentKey(node, scope))?.trim();
+      const inferred = getOriginsByFingerprint(scope).get(buildNodeContentKey(node, scope))?.trim();
       if (inferred) return freshOriginNames.has(inferred) ? inferred : null;
     }
     return null;
@@ -233,7 +273,7 @@ export function mergeParsedSourceNodes(
 
   const resolveOriginName = (
     node: ParsedNode,
-    options: { allowDisplayNameFallback: boolean }
+    options: { allowDisplayNameFallback: boolean; sourceLinked?: boolean }
   ): string | null => {
     const record = node as unknown as Record<string, unknown>;
     const originRaw =
@@ -242,8 +282,13 @@ export function mergeParsedSourceNodes(
         : "";
 
     if (originRaw && freshOriginNames.has(originRaw)) return originRaw;
+    resolveConnectionSplits();
+    const splitOrigin = options.sourceLinked && connectionSplitOrigins.size > 0
+      ? connectionSplitOrigins.get(buildNodeContentKey(node))
+      : undefined;
+    if (splitOrigin) return splitOrigin;
     const inferred = inferMatchingOriginName(node);
-    if (inferred) return inferred;
+    if (inferred && !reservedSplitOrigins.has(inferred)) return inferred;
 
     const candidate = (node.name || "").trim();
     if (options.allowDisplayNameFallback && candidate && freshOriginNames.has(candidate)) {
@@ -327,7 +372,7 @@ export function mergeParsedSourceNodes(
     if (sourceIds.includes(sourceId)) {
       hadExistingSourceNodes = true;
       const previousOriginName = originOf(node);
-      const originName = resolveOriginName(node, { allowDisplayNameFallback }) ?? previousOriginName;
+      const originName = resolveOriginName(node, { allowDisplayNameFallback, sourceLinked: true }) ?? previousOriginName;
       const fresh = originName ? takeFresh(originName) : null;
 
       const base = withoutNodeSourceIds(node, removed);

@@ -10,7 +10,8 @@
     { "methods": ["GET"], "local": "/api/auth/me", "worker": "/api/auth/me", "workerSource": "worker/src/routes/auth.ts", "difference": "包含是否需要初始化令牌，以及缺密钥配置状态。" },
     { "methods": ["POST"], "local": "/api/source-import", "worker": "/api/source-import", "workerSource": "worker/src/routes/subscriptions.ts", "difference": "边缘 fetch，不支持局域网源；逐跳 URL 校验与流式响应预算。" },
     { "methods": ["GET", "PATCH"], "local": "/api/settings/source-import", "worker": "/api/settings/source-import", "workerSource": "worker/src/routes/subscriptions.ts", "difference": "保留账户设置，但不能解除边缘网络限制。" },
-    { "methods": ["GET", "POST"], "local": "/api/subscriptions", "worker": "/api/subscriptions", "workerSource": "worker/src/routes/subscriptions.ts", "difference": "D1 保存加密订阅。" },
+    { "methods": ["GET", "POST"], "local": "/api/settings/web-update", "worker": null, "difference": "仅适用于在宿主机显式启用网页更新、使用官方稳定版资产的原版自托管安装；Worker 不接管宿主机更新。" },
+    { "methods": ["GET", "POST"], "local": "/api/subscriptions", "worker": "/api/subscriptions", "workerSource": "worker/src/routes/subscriptions.ts", "difference": "D1 保存加密订阅，表单节点源以 YAML 和 formNodeSource 标记保存。管理员可用 POST ?duplicate=<id> 无正文复制自己的订阅；副本采用新令牌与 revision，不复制刷新状态，仍受 D1 行容量限制。" },
     { "methods": ["GET", "PUT", "DELETE"], "local": "/api/subscriptions/:id", "worker": "/api/subscriptions/:id", "workerSource": "worker/src/routes/subscriptions.ts" },
     { "methods": ["POST"], "local": "/api/subscriptions/:id/refresh", "worker": "/api/subscriptions/:id/refresh", "workerSource": "worker/src/routes/subscriptions.ts", "difference": "使用边缘抓取预算。202 SUBSCRIPTION_REFRESH_PENDING 返回 continuation，使用同一 POST 的 X-SubBoost-Refresh-Continuation 请求头接续；终态保留原有 200 和失败语义，过期、已消费、版本不匹配的令牌返回 409。" },
     { "methods": ["POST"], "local": "/api/subscriptions/:id/reset-link", "worker": "/api/subscriptions/:id/reset-link", "workerSource": "worker/src/routes/subscriptions.ts", "difference": "保留 If-Match 契约，D1 revision 提供并发写入保护。" },
@@ -19,7 +20,7 @@
     { "methods": ["GET"], "local": "/api/templates/:id", "worker": "/api/templates/:id", "workerSource": "worker/src/routes/templates.ts", "difference": "内置详情可公开读取，自定义模板加密并受管理员认证保护。" },
     { "methods": ["GET"], "local": "/api/rules/search", "worker": "/api/rules/search", "workerSource": "worker/src/routes/rules.ts", "difference": "规则索引快照放入 D1。" },
     { "methods": ["GET"], "local": "/api/rules/cn-candidates", "worker": "/api/rules/cn-candidates", "workerSource": "worker/src/routes/rules.ts", "difference": "重用 D1 规则索引。" },
-    { "methods": ["POST"], "local": "/api/rules/detect", "worker": "/api/rules/detect", "workerSource": "worker/src/routes/rules.ts", "difference": "管理员认证、边缘抓取和 isolate 内存尽力限流。" },
+    { "methods": ["POST"], "local": "/api/rules/detect", "worker": "/api/rules/detect", "workerSource": "worker/src/routes/rules.ts", "difference": "管理员认证、边缘抓取和 isolate 内存尽力限流；原样传递受限二进制正文，用共享 Zstandard 解码器只读 MRS 文件头判断 domain/ipcidr。" },
     { "methods": ["POST"], "local": "/api/cron/update-subscriptions", "worker": "/api/cron/update-subscriptions", "workerSource": "worker/src/routes/cron.ts", "difference": "HTTP 要求 CRON_SECRET；另由原生 Cron 分批触发。" },
     { "methods": ["POST"], "local": "/api/cron/update-rule-index", "worker": "/api/cron/update-rule-index", "workerSource": "worker/src/routes/cron.ts", "difference": "HTTP 要求 CRON_SECRET；另由原生 Cron 触发并持久化快照。" },
     { "methods": ["GET"], "local": "/api/releases/latest", "worker": "/api/releases/latest", "workerSource": "worker/src/routes/releases.ts", "difference": "构建时注入版本，可用 RELEASE_REPO 指定检查目标。" }

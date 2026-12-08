@@ -200,6 +200,7 @@ test("账户设置显示配额、同源运行端点和 Cloudflare 局域网边�
     await main.getByText("1 / 10", { exact: true }).waitFor();
     await main.getByText(/Cloudflare 边缘节点无法访问.*局域网/).waitFor();
     assert.equal(await main.getByRole("switch", { name: /允许本机和局域网/ }).count(), 0);
+    assert.equal(await main.getByText("系统更新", { exact: true }).count(), 0);
     const ready = main.getByRole("link", { name: "/api/health/ready" });
     assert.equal(await ready.evaluate((link) => link.href), `${origin}/api/health/ready`);
   });
@@ -226,6 +227,35 @@ test("通过当前访问域名下载订阅配置", async () => {
     await page.getByTitle("下载订阅配置").click();
     assert.equal((await request).method(), "GET");
     assert.match((await download).suggestedFilename(), /\.yaml$/);
+  });
+});
+
+/** Worker 仪表盘应走共享复制请求，在列表中展示具有独立链接的副本。 */
+test("从订阅设置复制订阅", async () => {
+  const source = {
+    id: "s1", name: "测试订阅", token: "original-token", createdAt: "2025-01-01T00:00:00Z",
+    subscriptionUrl: `${origin}/api/subscriptions/original-token/config.yaml`,
+    autoUpdateState: { disabledAt: null, nodeQuotaFailureCount: 0 },
+  };
+  const copy = { ...source, id: "s2", name: "测试订阅 副本", token: "copy-token",
+    subscriptionUrl: `${origin}/api/subscriptions/copy-token/config.yaml` };
+  const requests = [];
+  await withPage({
+    "GET /api/auth/me": adminAuth,
+    "GET /api/subscriptions": { subscriptions: [source] },
+    "POST /api/subscriptions": (route) => {
+      const url = new URL(route.request().url());
+      requests.push(url.searchParams.get("duplicate"));
+      return route.fulfill({ status: 201, json: { subscription: copy } });
+    },
+  }, async (page) => {
+    await page.goto(`${origin}/dashboard`);
+    await page.getByTitle("订阅设置（改名 / 自动更新）").click();
+    await page.getByRole("dialog").getByRole("button", { name: "复制订阅" }).click();
+    await page.getByText("订阅已复制", { exact: true }).waitFor();
+    await page.getByText(source.name, { exact: true }).waitFor();
+    await page.getByText(copy.name, { exact: true }).waitFor();
+    assert.deepEqual(requests, [source.id]);
   });
 });
 
