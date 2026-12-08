@@ -1,3 +1,4 @@
+// 验证原版发布资产生成、版本元数据和离线打包边界。
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -45,6 +46,15 @@ function expectExecutable(filePath: string): void {
   expect(statSync(filePath).mode & 0o111).not.toBe(0);
 }
 
+function writeManagerFixture(root: string): void {
+  writeText(
+    root,
+    "local/scripts/subboost.sh",
+    "#!/usr/bin/env bash\r\n# BEGIN MAINTENANCE MODULE\r\nsource example.sh\r\n# END MAINTENANCE MODULE\r\nbackup_cmd\r\n",
+  );
+  writeText(root, "local/scripts/subboost-maintenance.sh", "backup_cmd() { echo subboost; }\r\n");
+}
+
 function withTempVersionRepo(run: (root: string) => void): void {
   const root = mkdtempSync(join(tmpdir(), "subboost-public-release-assets-"));
   try {
@@ -68,7 +78,7 @@ function withTempVersionRepo(run: (root: string) => void): void {
         "",
       ].join("\r\n"),
     );
-    writeText(root, "public/local/scripts/subboost.sh", "#!/usr/bin/env bash\r\necho subboost\r\n");
+    writeManagerFixture(join(root, "public"));
     run(root);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -132,7 +142,10 @@ describe("public selfhost release assets script", () => {
       expect(installScript).not.toContain(
         'DEFAULT_COMPOSE_URL="https://github.com/SubBoost/subboost/releases/latest/download/docker-compose.image.yml"'
       );
-      expect(readFileSync(join(bundle.output, "subboost-manager"), "utf8")).not.toContain("\r");
+      const manager = readFileSync(join(bundle.output, "subboost-manager"), "utf8");
+      expect(manager).not.toContain("\r");
+      expect(manager).toContain("backup_cmd() { echo subboost; }\nbackup_cmd\n");
+      expect(manager).not.toContain("source example.sh");
       const releaseCompose = readFileSync(join(bundle.output, "docker-compose.image.yml"), "utf8");
       expect(releaseCompose).toContain(
         "image: ${SUBBOOST_CANDIDATE_IMAGE:-ghcr.io/subboost/subboost@sha256:abc123}",
@@ -148,6 +161,23 @@ describe("public selfhost release assets script", () => {
       );
     });
   }, 10_000);
+
+  /** 管理模块缺失或重复时，拒绝打包并保留上一份成功产物。 */
+  it.each([0, 2])("preserves the prior bundle when the manager has %i maintenance blocks", (count) => {
+    withTempVersionRepo((root) => {
+      const publicRoot = join(root, "public");
+      const args = publicReleaseAssets.parseArgs(["--output", "dist/assets", "--build-sha", "abcdef1234567890"]);
+      const bundle = publicReleaseAssets.createBundle(publicRoot, args);
+      const managerPath = join(bundle.output, "subboost-manager");
+      const oldManager = readFileSync(managerPath, "utf8");
+      const block = "# BEGIN MAINTENANCE MODULE\nsource example.sh\n# END MAINTENANCE MODULE\n";
+      writeText(publicRoot, "local/scripts/subboost.sh", `#!/usr/bin/env bash\n${block.repeat(count)}`);
+      expect(() => publicReleaseAssets.createBundle(publicRoot, args)).toThrow(
+        `Expected one maintenance module marker in subboost.sh, found ${count}.`,
+      );
+      expect(readFileSync(managerPath, "utf8")).toBe(oldManager);
+    });
+  });
 
   it("honors GitHub workflow environment defaults and validates empty explicit release args", () => {
     process.env.SUBBOOST_RELEASE_ASSET_BASE_URL = "https://github.com/SubBoost/subboost/releases/download/v9.8.7";
@@ -309,7 +339,7 @@ describe("public selfhost release assets script", () => {
         "services:\n  app:\n    image: ${SUBBOOST_IMAGE:?set SUBBOOST_IMAGE}\n",
       );
       writeText(root, "local/scripts/install.sh", "#!/usr/bin/env bash\necho install\n");
-      writeText(root, "local/scripts/subboost.sh", "#!/usr/bin/env bash\necho subboost\n");
+      writeManagerFixture(root);
 
       expect(() => publicReleaseAssets.buildManifest(root, publicReleaseAssets.parseArgs([]))).toThrow(
         "git rev-parse HEAD failed"

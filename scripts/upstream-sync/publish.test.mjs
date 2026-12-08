@@ -1,7 +1,9 @@
 // 验证 bot 的 PR/Issue 决策和重复运行行为，不向 GitHub 写入测试数据。
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
 import { openSyncPr, publishSync } from './publish.mjs';
+
+// 保留同步工作流的 Node 入口，并让 Vitest 执行同一套发布桩测试。
+const { test } = await (process.env.VITEST ? import('vitest') : import('node:test'));
 
 const repo = 'shenleg/subboost';
 const base = 'a'.repeat(40);
@@ -22,8 +24,9 @@ const blocked = {
 function fixture(plan, options = {}) {
   const writes = [];
   const pushes = [];
+  let mainReads = 0;
   const run = () => publishSync({ repo, plan, gate: options.gate ?? 'success', runUrl: link }, {
-    getMain: () => options.main ?? base,
+    getMain: () => options.mainSequence?.[mainReads++] ?? options.main ?? base,
     reproduce: () => options.reproduced ?? candidate,
     push: (...args) => pushes.push(args),
     request: (path, data) => {
@@ -70,6 +73,43 @@ test('does not publish on stale main, absent validation, or candidate mismatch',
   }
 });
 
+/** 重算通过不代表基线仍有效；最后一次检查发现变化时不能推送。 */
+test('skips publishing if main advances while the candidate is being reproduced', () => {
+  const { run, writes, pushes } = fixture(candidatePlan, { mainSequence: [base, upstream] });
+  assert.match(run(), /候选复验期间更新/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(pushes, []);
+});
+
+/** 没有新提交的计划不应创建分支、PR 或 Issue。 */
+test('rejects non-publishable plan states', () => {
+  const { run, writes, pushes } = fixture({ state: 'current', base, upstream });
+  assert.throws(run, /只发布已分类的同步报告/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(pushes, []);
+});
+
+/** 没有共同祖先时应能发布有用的接手原因，不生成没有依据的 diff 链接。 */
+test('reports a blocked history without a compare link or path section', () => {
+  const { run, writes, pushes } = fixture({ state: 'blocked', base, upstream, reason: '没有共同祖先' }, { gate: 'skipped' });
+  assert.match(run(), /人工接手 Issue/);
+  assert.deepEqual(pushes, []);
+  assert.match(writes[0].body.body, /没有共同祖先/);
+  assert.doesNotMatch(writes[0].body.body, /\/compare\/|涉及路径/);
+});
+
+/** 候选报告应能展示普通文件名，并给维护者提示还有未展示的文件。 */
+test('lists sample paths and points to the rest of a larger candidate diff', () => {
+  const paths = [{ status: 'M', path: 'packages/core/src/nodes.ts' }];
+  const { run, writes } = fixture({ ...candidatePlan, pathCount: 3, paths });
+  run();
+  const body = writes[0].body.body;
+  assert.match(body, /涉及 3 个路径/);
+  assert.ok(body.includes('- M `"packages/core/src/nodes.ts"`'));
+  assert.match(body, /另有 2 个路径/);
+});
+
+/** 已存在的同步 PR 保留人工改动，即使此次门禁结果可发布。 */
 test('keeps an active sync PR and any manual commits on its branch', () => {
   const prs = [{ head: { ref: 'automation/upstream-sync/previous', repo: { full_name: repo } } }];
   const { run, writes, pushes } = fixture(candidatePlan, { prs });

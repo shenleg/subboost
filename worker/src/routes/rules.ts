@@ -150,7 +150,8 @@ export const ruleRoutes = new Hono<WorkerApp>().get("/rules/search", async (c) =
     const { fetch } = createExternalTransport(c.env);
     return handleRuleDetection(c.req.raw, async (url) => {
       const response = await fetch(url, { headers: { "User-Agent": SUBSCRIPTION_IMPORT_USER_AGENTS[0] } });
-      return response.ok ? response.text() : null;
+      // MRS 是压缩的二进制文件；识别器在校验文件类型后自行解码。
+      return response.ok ? new Uint8Array(await response.arrayBuffer()) : null;
     });
   });
 });

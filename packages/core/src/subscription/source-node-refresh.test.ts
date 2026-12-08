@@ -1,3 +1,4 @@
+// 验证订阅源刷新、节点身份和相邻的订阅元数据契约。
 import { describe, expect, it } from "vitest";
 import type { ParsedNode } from "../types/node";
 import {
@@ -22,6 +23,12 @@ import {
   resolveAutoUpdateIntervalPolicy,
 } from "./auto-update-interval";
 
+/**
+ * 构造刷新用的有效 Shadowsocks 节点。
+ * @param name 测试中的节点名。
+ * @param patch 场景特定的覆盖值，例如上次保存的来源。
+ * @returns 可传给刷新接口的节点；无主动抛错。
+ */
 function ssNode(name: string, patch: Record<string, unknown> = {}): ParsedNode {
   return {
     name,
@@ -242,6 +249,62 @@ describe("source node refresh helpers", () => {
 
     expect(result.nodes.map((node) => node.name)).toEqual(["Existing", "Fresh A", "Fresh B"]);
     expect(result.nodes[0]).not.toHaveProperty(SOURCE_IDS_KEY);
+  });
+
+  it.each([
+    { description: "two previous originals", origins: ["Old A", "Old B"] },
+    { description: "only an approximate endpoint match", origins: ["Old A"], server: "203.0.113.2" },
+    { description: "smart matching disabled", origins: ["Old A"], smartNodeMatchingEnabled: false },
+  ])("does not transfer a binding with $description", ({ origins, server, smartNodeMatchingEnabled }) => {
+    const state = origins.map((origin) => ssNode(`Alias ${origin}`, {
+      server: "203.0.113.1", [ORIGIN_NAME_KEY]: origin, [SOURCE_IDS_KEY]: ["source-a"],
+    }));
+    const parsed = prepareSourceParsedNodes(["Fresh A", "Fresh B"].map((name) =>
+      ssNode(name, { server: server ?? "203.0.113.1" })
+    ), {});
+    const result = mergeParsedSourceNodes(state, parsed, [], { sourceId: "source-a", smartNodeMatchingEnabled });
+    expect(result.nodes.map(({ name }) => name)).toEqual(["Fresh A", "Fresh B"]);
+    expect(result.renameMap.size).toBe(0);
+  });
+
+  /** 套餐信息不是可用代理，不应因为端点相同而继承真实节点的手动命名。 */
+  it("keeps the legacy name on a real proxy instead of a preceding account-info alias", () => {
+    const server = "shared.example.com";
+    const stored = ssNode("手动命名", { server, [ORIGIN_NAME_KEY]: "Old", [SOURCE_IDS_KEY]: ["source-a"] });
+    const nodes = [ssNode("剩余流量: 1 GB", { server }), ssNode("Working", { server })];
+    const result = mergeParsedSourceNodes([stored], nodes, [], { sourceId: "source-a" });
+    expect(result.nodes.map((node) => [node.name, Reflect.get(node, ORIGIN_NAME_KEY)])).toEqual([
+      ["手动命名", "Working"],
+      ["剩余流量: 1 GB", "剩余流量: 1 GB"],
+    ]);
+  });
+
+  /** 多个节点共用一个原名时，旧连接只绑定到能唯一定位的别名。 */
+  it("skips a new origin that names multiple distinct endpoints when carrying over a legacy name", () => {
+    const server = "shared.example.com";
+    const stored = ssNode("手动命名", { server, [ORIGIN_NAME_KEY]: "Old", [SOURCE_IDS_KEY]: ["source-a"] });
+    const nodes = [ssNode("Repeated", { server }), ssNode("Repeated"), ssNode("Unique", { server })];
+    const result = mergeParsedSourceNodes([stored], nodes, [], { sourceId: "source-a" });
+    expect(result.nodes.map((node) => [node.name, Reflect.get(node, ORIGIN_NAME_KEY)])).toEqual([
+      ["手动命名", "Unique"],
+      ["Repeated", "Repeated"],
+      ["Repeated (2)", "Repeated"],
+    ]);
+  });
+
+  /** 其他来源的手动命名独立保留，不干扰当前来源的精确别名迁移。 */
+  it("preserves an unrelated source with a matching endpoint during alias migration", () => {
+    const server = "shared.example.com";
+    const stored = ssNode("手动命名", { server, [ORIGIN_NAME_KEY]: "Old", [SOURCE_IDS_KEY]: ["source-a"] });
+    const other = ssNode("其他来源", { server, [ORIGIN_NAME_KEY]: "Other", [SOURCE_IDS_KEY]: ["source-b"] });
+    const result = mergeParsedSourceNodes([other, stored], [ssNode("First", { server }), ssNode("Second", { server })], [], {
+      sourceId: "source-a",
+    });
+    expect(result.nodes).toEqual([
+      other,
+      expect.objectContaining({ name: "手动命名", [ORIGIN_NAME_KEY]: "First", [SOURCE_IDS_KEY]: ["source-a"] }),
+      expect.objectContaining({ name: "Second", [SOURCE_IDS_KEY]: ["source-a"] }),
+    ]);
   });
 
   it("keeps source insertion position and renames colliding refreshed nodes", () => {

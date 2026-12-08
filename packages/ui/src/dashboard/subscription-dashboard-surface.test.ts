@@ -1,3 +1,4 @@
+// 验证订阅仪表盘通过其适配器处理真实操作与失败反馈。
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -189,6 +190,7 @@ function createAdapter(overrides: Partial<DashboardSurfaceAdapter> = {}): Dashbo
     editSubscriptionHref: (sub) => `/edit/${sub.id}`,
     fetchSubscriptions: vi.fn(async () => [subscription]),
     deleteSubscription: vi.fn(async () => undefined),
+    duplicateSubscription: vi.fn(async () => subscription),
     refreshSubscription: vi.fn(async () => ({ updated: true } as any)),
     updateSubscriptionSettings: vi.fn(async () => undefined),
     renderAnnouncement: () => "announcement",
@@ -533,6 +535,42 @@ describe("SubscriptionDashboardSurface", () => {
       "Failed to delete subscription:",
       expect.objectContaining({ message: "delete failed" })
     );
+  });
+
+  it("adds the duplicate to the list and closes settings without confirmation", async () => {
+    const duplicate = { ...subscription, id: "duplicate", token: "new", name: "Primary 副本" };
+    const adapter = createAdapter({ duplicateSubscription: vi.fn(async () => duplicate) });
+    renderSurface(adapter, { 0: [subscription], 1: false, 4: true, 5: subscription });
+
+    await mocks.captures.settingsDialog.onDuplicate();
+
+    expect(adapter.duplicateSubscription).toHaveBeenCalledExactlyOnceWith(subscription.id);
+    expect(mocks.confirmDialog).not.toHaveBeenCalled();
+    expect((stateMock.setters[0] as any).lastValue).toEqual([duplicate, subscription]);
+    expect(stateMock.setters[4]).toHaveBeenCalledWith(false);
+    expect(mocks.toast).toHaveBeenCalledWith({ title: "订阅已复制" });
+  });
+
+  it("shows the existing quota error and keeps settings open when duplication fails", async () => {
+    const message = "已达到订阅数量上限 (3)";
+    const adapter = createAdapter({ duplicateSubscription: vi.fn(async () => { throw new Error(message); }) });
+    renderSurface(adapter, { 0: [subscription], 1: false, 4: true, 5: subscription });
+    await mocks.captures.settingsDialog.onDuplicate();
+    expect(stateMock.setters[4]).not.toHaveBeenCalled();
+    expect(mocks.toast).toHaveBeenCalledWith({ title: message, variant: "destructive" });
+  });
+
+  /** 一次复制没有选中订阅时不发请求；非标准异常也应给出可读的失败反馈。 */
+  it("does not duplicate a closed selection and handles a non-Error rejection", async () => {
+    const adapter = createAdapter({ duplicateSubscription: vi.fn(async () => { throw "unavailable"; }) });
+    renderSurface(adapter, { 0: [subscription], 1: false, 4: false, 5: null });
+    await mocks.captures.settingsDialog.onDuplicate();
+    expect(adapter.duplicateSubscription).not.toHaveBeenCalled();
+
+    const opened = renderSurface(adapter, { 0: [subscription], 1: false, 4: true, 5: subscription });
+    await mocks.captures.settingsDialog.onDuplicate();
+    expect(opened.setters[4]).not.toHaveBeenCalled();
+    expect(mocks.toast).toHaveBeenCalledWith({ title: "复制失败", variant: "destructive" });
   });
 
   it("confirms link rotation, guards duplicate clicks and preserves unsaved settings", async () => {

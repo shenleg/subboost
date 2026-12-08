@@ -102,6 +102,59 @@ it("订阅 CRUD 返回当前站点链接、保留未提交字段并替换配置"
   expect((await fixture.request(path, { headers })).status).toBe(404);
 });
 
+/** 表单源复用共享 YAML 格式；保存、读取和刷新都要保留识别标记。 */
+it("持久化表单节点来源并在手动刷新后保留配置及公开 YAML", async () => {
+  await using fixture = await createWorkerFixture({ bindings: { ENCRYPTION_KEY: "subscription-test" } });
+  const headers = await adminHeaders(fixture.request);
+  const formNode = { name: "Manual SOCKS5", type: "socks5", server: "manual.example", port: 1080 };
+  const source = { id: "manual", type: "yaml", formNodeSource: true,
+    content: "proxies:\n  - {name: Manual SOCKS5, type: socks5, server: manual.example, port: 1080}" };
+  const { id, subscriptionUrl } = await createSubscription(fixture.request, headers, { config: { sources: [source] }, nodes: [formNode] });
+  const detail = () => fixture.request(`${root}/${id}`, { headers });
+  await expect((await detail()).json()).resolves.toMatchObject({ subscription: { config: { sources: [source] }, nodes: [formNode] } });
+  const refreshed = await fixture.request(`${root}/${id}/refresh`, { method: "POST", headers });
+  expect(refreshed.status).toBe(200);
+  await expect((await detail()).json()).resolves.toMatchObject({ subscription: { config: { sources: [source] }, nodes: [formNode] } });
+  const download = await fixture.request(subscriptionUrl);
+  expect(download.status).toBe(200);
+  await expect(download.text()).resolves.toContain("server: manual.example");
+});
+
+/** 副本复制业务快照而不是存储身份；不会在复制时刷新或复制旧状态。 */
+it("仅管理员能复制自己的订阅，副本保留内容但拥有独立 ID 和公开令牌", async () => {
+  await using fixture = await createWorkerFixture({ bindings: { ENCRYPTION_KEY: "subscription-test", now: () => 1_000_000 } });
+  const headers = await adminHeaders(fixture.request);
+  const config = { rules: ["MATCH,DIRECT"], sources: [{ id: "saved", type: "yaml", formNodeSource: true, content: "proxies: []" }] };
+  const urls = ["https://source.example/nodes"];
+  const subscriptionInfo = { upload: 1, download: 2, total: 10 };
+  const source = await createSubscription(fixture.request, headers, { config, urls, subscriptionInfo, autoUpdateInterval: 360 });
+  await fixture.db.prepare("UPDATE Subscription SET lastUpdatedAt = ?, isPrimary = 1 WHERE id = ?").bind(900_000, source.id).run();
+  await fixture.db.prepare(`INSERT INTO SubscriptionAutoUpdateState (subscriptionId, externalFailureCount, createdAt, updatedAt)
+    VALUES (?, 2, ?, ?)`).bind(source.id, 900_000, 900_000).run();
+  const duplicate = (id: string, requestHeaders?: HeadersInit) =>
+    fixture.request(`${root}?duplicate=${encodeURIComponent(id)}`, { method: "POST", headers: requestHeaders });
+  expect((await duplicate(source.id)).status).toBe(401);
+  const notFound = await duplicate("unknown", headers);
+  expect(notFound.status).toBe(404);
+  await expect(notFound.json()).resolves.toMatchObject({ code: "NOT_FOUND" });
+  const result = await duplicate(source.id, headers);
+  expect(result.status).toBe(201);
+  expect(result.headers.get("Cache-Control")).toBe("no-store");
+  const { subscription: copy } = await result.json() as { subscription: typeof source };
+  expect(copy.id).not.toBe(source.id);
+  expect(copy.token).not.toBe(source.token);
+  expect(copy.subscriptionUrl).not.toBe(source.subscriptionUrl);
+  const detail = await fixture.request(`${root}/${copy.id}`, { headers });
+  await expect(detail.json()).resolves.toMatchObject({ subscription: {
+    name: "Example 副本", urls, nodes: [node], config, subscriptionInfo, autoUpdateInterval: 360,
+    isPrimary: false, lastUpdatedAt: null, autoUpdateState: { externalFailureCount: 0, lastAttemptedAt: null },
+  } });
+  expect((await fixture.request(copy.subscriptionUrl)).status).toBe(200);
+  await fixture.request(`${root}/${source.id}`, { method: "DELETE", headers });
+  expect((await fixture.request(source.subscriptionUrl)).status).toBe(404);
+  expect((await fixture.request(copy.subscriptionUrl)).status).toBe(200);
+});
+
 /** 验证客户端免登录获取配置与令牌失效。 */
 it("用公开令牌免登录下载 YAML 和 Clash 流量头，删除即失效", async () => {
   await using fixture = await createWorkerFixture({ bindings: { ENCRYPTION_KEY: "subscription-test" } });

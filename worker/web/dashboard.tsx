@@ -1,8 +1,9 @@
-// 将原版订阅仪表盘接到 Worker HTTP，透明接续跨预算的手动刷新。
+// 将原版订阅仪表盘接到 Worker HTTP，支持复制并透明接续跨预算的手动刷新。
 import {
   SubscriptionDashboardSurface,
   type DashboardSurfaceAdapter,
 } from "@subboost/ui/dashboard/subscription-dashboard-surface";
+import { duplicateSubscription } from "@subboost/ui/dashboard/duplicate-subscription";
 import { readJsonResponse } from "@subboost/ui/product/client-response";
 import type { RefreshSubscriptionResponse, Subscription, SubscriptionLink } from "@subboost/ui/dashboard/dashboard-types";
 import { LOCAL_AUTO_UPDATE_POLICY } from "../../local/src/lib/auto-update-policy";
@@ -36,6 +37,7 @@ const workerDashboardAdapter: DashboardSurfaceAdapter = {
     const response = await fetch(`/api/subscriptions/${encodeURIComponent(id)}`, { method: "DELETE" });
     await readJsonResponse<{ error?: string }>(response, "删除失败");
   },
+  duplicateSubscription: (id) => duplicateSubscription("/api/subscriptions", id),
   refreshSubscription: async (id) => {
     const path = `/api/subscriptions/${encodeURIComponent(id)}/refresh`;
     let continuation: string | undefined;
