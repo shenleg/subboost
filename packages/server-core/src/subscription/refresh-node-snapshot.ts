@@ -1,3 +1,4 @@
+// 刷新各订阅源并合成节点、流量和配置引用的统一快照。
 import { parseSubscription } from "@subboost/core/parser";
 import { stripImportedNodeControlFields } from "@subboost/core/subscription/imported-node-controls";
 import {
@@ -13,7 +14,6 @@ import {
 import {
   hasSubscriptionUserInfo,
   mergeSubscriptionUserInfo,
-  normalizeSubscriptionUserInfo,
   parseSubscriptionUserInfo,
   resolveSubscriptionUserInfo,
   type SubscriptionUserInfo,
@@ -26,6 +26,7 @@ import type { SubscriptionImportErrorCategory } from "@subboost/core/subscriptio
 import type { ParsedNode } from "@subboost/core/types/node";
 import { composeNodeNameRenameMaps } from "@subboost/core/subscription/node-name-references";
 import { normalizeSavedSourcesForPersistence, type SavedSource, type SavedSourceType } from "./saved-sources";
+import { combineSourceUserInfo } from "./source-import";
 
 type UrlNodeFetchResult = {
   ok: boolean;
@@ -59,6 +60,8 @@ export type RefreshNodeSnapshotOptions = {
   storedNodes: ParsedNode[];
   fetchUrlNodes: (source: SavedSource) => Promise<UrlNodeFetchResult>;
   fetchUrlUserInfo?: (source: SavedSource) => Promise<Record<string, string> | undefined>;
+  /** 区分边缘调度中断与可忽略的流量接口故障。 */
+  shouldPropagateUserInfoError?: (error: unknown) => boolean;
 };
 
 export type RefreshNodeSnapshotResult = {
@@ -119,7 +122,8 @@ export async function refreshNodeSnapshot(
   const savedSources = normalizeSavedSourcesForPersistence(options.config.sources, {
     fallbackUrls: options.urls,
   });
-  let refreshedSavedSources = savedSources.map((source) => ({ ...source }));
+  const currentUsage = new Map<string, SubscriptionUserInfo>();
+  const refreshedIds = new Set<string>();
   const validSourceIds = new Set(savedSources.map((source) => source.id));
   const deletedNodeNames = getDeletedNodeNames(options.config);
   const deletedNodes = getDeletedNodes(options.config);
@@ -170,31 +174,21 @@ export async function refreshNodeSnapshot(
     mergeStableMetadataValue(planNameState, responseInfo.planName);
   };
 
-  const updateSourceSubscriptionInfo = (sourceId: string, info: SubscriptionUserInfo | undefined) => {
-    const index = refreshedSavedSources.findIndex((source) => source.id === sourceId);
-    if (index < 0) return;
-
-    const normalized = normalizeSubscriptionUserInfo(info);
-    if (hasSubscriptionUserInfo(normalized)) {
-      refreshedSavedSources = refreshedSavedSources.map((source, i) =>
-        i === index ? { ...source, subscriptionUserInfo: normalized } : source
-      );
-      return;
+  const collectSupplementalInfo = async (source: SavedSource) => {
+    if (!options.fetchUrlUserInfo) return;
+    let headers: Record<string, string> | undefined;
+    try {
+      headers = await options.fetchUrlUserInfo(source);
+    } catch (error) {
+      if (options.shouldPropagateUserInfoError?.(error)) throw error;
+      return; // 流量元数据可缺失，但调用方的调度中断不能被当成刷新成功。
     }
-
-    refreshedSavedSources = refreshedSavedSources.map((source, i) => {
-      if (i !== index) return source;
-      const next = { ...source };
-      delete next.subscriptionUserInfo;
-      return next;
-    });
-  };
-
-  const mergeSourceSubscriptionInfo = (sourceId: string, info: SubscriptionUserInfo | undefined) => {
-    updateSourceSubscriptionInfo(sourceId, info);
-    const normalized = normalizeSubscriptionUserInfo(info);
-    if (hasSubscriptionUserInfo(normalized)) {
-      mergeSubscriptionUserInfo(subscriptionInfo, normalized);
+    mergeResponseMetadata(headers);
+    const header = headers?.["subscription-userinfo"];
+    if (!header) return;
+    const info = resolveSubscriptionUserInfo(parseSubscriptionUserInfo(header));
+    if (hasSubscriptionUserInfo(info)) {
+      currentUsage.set(source.id, combineSourceUserInfo(info, currentUsage.get(source.id)));
     }
   };
 
@@ -210,20 +204,7 @@ export async function refreshNodeSnapshot(
         refreshedSourceCount += 1;
       }
       currentNodes = detached.nodes;
-      if (
-        typeof options.fetchUrlUserInfo === "function" &&
-        shouldFetchSupplementalUserInfoForSource(source)
-      ) {
-        const headers = await options.fetchUrlUserInfo(source);
-        if (headers) {
-          mergeResponseMetadata(headers);
-          const header = headers["subscription-userinfo"];
-          mergeSourceSubscriptionInfo(
-            source.id,
-            header ? resolveSubscriptionUserInfo(parseSubscriptionUserInfo(header)) : undefined
-          );
-        }
-      }
+      if (shouldFetchSupplementalUserInfoForSource(source)) await collectSupplementalInfo(source);
       continue;
     }
 
@@ -231,17 +212,6 @@ export async function refreshNodeSnapshot(
 
     if (source.type === "url") {
       const fetched = await options.fetchUrlNodes(source);
-      mergeResponseMetadata(fetched.headers);
-      const userInfoHeader = fetched.headers?.["subscription-userinfo"];
-      const rawUserInfo = userInfoHeader ? parseSubscriptionUserInfo(userInfoHeader) : undefined;
-      const resolvedUserInfo = resolveSubscriptionUserInfo(
-        rawUserInfo,
-        fetched.ok ? fetched.nodes : []
-      );
-      if (hasSubscriptionUserInfo(resolvedUserInfo)) {
-        mergeSubscriptionUserInfo(subscriptionInfo, resolvedUserInfo);
-      }
-
       if (!fetched.ok || fetched.nodes.length === 0) {
         const errorInfo = fetched.errorInfo ?? null;
         const firstParseError =
@@ -261,7 +231,11 @@ export async function refreshNodeSnapshot(
         });
         continue;
       }
-      updateSourceSubscriptionInfo(source.id, resolvedUserInfo);
+      refreshedIds.add(source.id);
+      mergeResponseMetadata(fetched.headers);
+      const header = fetched.headers?.["subscription-userinfo"];
+      const usage = resolveSubscriptionUserInfo(header ? parseSubscriptionUserInfo(header) : undefined, fetched.nodes);
+      if (hasSubscriptionUserInfo(usage)) currentUsage.set(source.id, usage);
 
       const parsedNodes = prepareSourceParsedNodes(fetched.nodes, {
         currentTag: source.tag,
@@ -292,15 +266,13 @@ export async function refreshNodeSnapshot(
 
     try {
       const parsed = parseSubscription(source.content);
-      const resolvedUserInfo = resolveSubscriptionUserInfo(undefined, parsed.nodes);
-      if (hasSubscriptionUserInfo(resolvedUserInfo)) {
-        mergeSubscriptionUserInfo(subscriptionInfo, resolvedUserInfo);
-      }
       if (parsed.nodes.length === 0) {
         recordFailedSource(source, "未解析到可用节点", { errorCategory: "parse" });
         continue;
       }
-      updateSourceSubscriptionInfo(source.id, resolvedUserInfo);
+      const resolvedUserInfo = resolveSubscriptionUserInfo(undefined, parsed.nodes);
+      if (hasSubscriptionUserInfo(resolvedUserInfo)) currentUsage.set(source.id, resolvedUserInfo);
+      refreshedIds.add(source.id);
 
       const parsedNodes = prepareSourceParsedNodes(parsed.nodes, {
         currentTag: source.tag,
@@ -328,33 +300,39 @@ export async function refreshNodeSnapshot(
     }
   }
 
-  if (
-    typeof options.fetchUrlUserInfo === "function" &&
-    usedUrlFetch &&
-    (
-      !hasSubscriptionUserInfo(subscriptionInfo) ||
-      savedSources.some((source) => source.type === "url" && shouldFetchSupplementalUserInfoForSource(source))
-    )
-  ) {
+  if (options.fetchUrlUserInfo && usedUrlFetch) {
     for (const source of savedSources) {
-      if (source.type !== "url" || source.useProxyProviders) continue;
-      if (!shouldFetchSupplementalUserInfoForSource(source) && hasSubscriptionUserInfo(subscriptionInfo)) continue;
-      const headers = await options.fetchUrlUserInfo(source);
-      if (!headers) continue;
-      mergeResponseMetadata(headers);
-      const header = headers["subscription-userinfo"];
-      mergeSourceSubscriptionInfo(
-        source.id,
-        header ? resolveSubscriptionUserInfo(parseSubscriptionUserInfo(header)) : undefined
-      );
+      if (source.type !== "url" || !refreshedIds.has(source.id)) continue;
+      if (!shouldFetchSupplementalUserInfoForSource(source) && currentUsage.has(source.id)) continue;
+      await collectSupplementalInfo(source);
     }
   }
+
+  // Keep failed sources' previous snapshots for display without charging
+  // those stale readings to this refresh.
+  const refreshedSavedSources = savedSources.map((source) => {
+    const usage = currentUsage.get(source.id);
+    if (usage) {
+      mergeSubscriptionUserInfo(subscriptionInfo, usage);
+      return { ...source, subscriptionUserInfo: usage };
+    }
+    if (refreshedIds.has(source.id)) delete source.subscriptionUserInfo;
+    return source;
+  });
 
   if (!profileWebPageUrlState.conflicted && profileWebPageUrlState.value) {
     subscriptionInfo.profileWebPageUrl = profileWebPageUrlState.value;
   }
   if (!planNameState.conflicted && planNameState.value) {
     subscriptionInfo.planName = planNameState.value;
+  }
+
+  // Saved references only use the original snapshot's names. Drop aliases introduced between sources.
+  if (renameMap.size) {
+    const originalNames = new Set(options.storedNodes.map((node) => node.name.trim()));
+    for (const name of renameMap.keys()) {
+      if (!originalNames.has(name)) renameMap.delete(name);
+    }
   }
 
   return {

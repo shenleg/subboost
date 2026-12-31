@@ -224,6 +224,38 @@ it("手动刷新发布新节点与流量数据，来源全失败时保留缓存"
   expect(await yaml.text()).toContain("fresh.example");
 });
 
+/** #16：普通源由导入器补取一次；仅配置流量 UA 的代理提供者只回源 HEAD。 */
+it("手动刷新不重复补取流量，并从代理提供者的原 URL 读取流量", async () => {
+  const calls: Array<{ path: string; method: string | undefined; agent: string | null }> = [];
+  await using fixture = await createWorkerFixture({ bindings: {
+    ENCRYPTION_KEY: "subscription-test",
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      calls.push({ path, method: init?.method, agent: new Headers(init?.headers).get("User-Agent") });
+      if (path === "/nodes") {
+        return new Response("ss://YWVzLTEyOC1nY206cGFzcw@fresh.example:443#Fresh");
+      }
+      return new Response(null, { headers: {
+        "subscription-userinfo": path === "/info" ? "upload=10240; download=20480; total=102400" : "upload=1024; download=2048; total=10240",
+      } });
+    },
+  } });
+  const headers = await adminHeaders(fixture.request);
+  const { id, subscriptionUrl } = await createSubscription(fixture.request, headers, { config: { sources: [
+    { id: "nodes", type: "url", content: "https://source.example/nodes", userinfoUrl: "https://source.example/info" },
+    { id: "provider", type: "url", content: "https://source.example/provider", useProxyProviders: true, userinfoUserAgent: "provider-agent" },
+  ] } });
+  const refresh = await fixture.request(`${root}/${id}/refresh`, { method: "POST", headers });
+  expect(refresh.status).toBe(200);
+  expect(calls.filter(call => call.path === "/info").map(call => call.method)).toEqual(["HEAD"]);
+  expect(calls.filter(call => call.path === "/provider")).toEqual([
+    { path: "/provider", method: "HEAD", agent: "provider-agent" },
+  ]);
+  const yaml = await fixture.request(subscriptionUrl);
+  expect(yaml.status).toBe(200);
+  expect(yaml.headers.get("Subscription-Userinfo")).toBe("upload=11264; download=22528; total=112640");
+});
+
 /** 生成前的配置校验仍在刷新提交前执行，失败不覆盖旧快照。 */
 it("手动刷新遇到无效的基础监听配置时保留旧快照", async () => {
   await using fixture = await createWorkerFixture({ bindings: {

@@ -7,6 +7,7 @@ import {
   prepareRefreshCacheSnapshot, refreshNodeSnapshot, SUBSCRIPTION_IMPORT_USER_AGENTS,
   type RefreshNodeSnapshotOptions,
 } from "@subboost/server-core/subscription";
+import { SubscriptionCronLeaseLostError } from "./subscription-cron-store";
 import type { SubscriptionSecrets } from "./subscription-store";
 import type { createExternalTransport } from "./transport";
 
@@ -18,6 +19,14 @@ const USERINFO_MAX_BYTES = 256 * 1024;
 
 /** 可分别装饰或重放的订阅正文和补充流量回调。 */
 export type SubscriptionFetchCallbacks = Pick<RefreshNodeSnapshotOptions, "fetchUrlNodes" | "fetchUrlUserInfo">;
+
+type UserInfoSource = Parameters<NonNullable<SubscriptionFetchCallbacks["fetchUrlUserInfo"]>>[0];
+
+function providerUserInfoUrl(source: UserInfoSource): string | undefined {
+  // 普通订阅的导入器已在本次预算内补取流量；只有代理提供者不下载正文。
+  if (!source.useProxyProviders) return undefined;
+  return source.userinfoUrl || (source.userinfoUserAgent?.trim() ? source.content : undefined);
+}
 
 /**
  * 用一个调用共享的出站预算构造两种刷新回调，便于 Cron 按回调用途安排和重放。
@@ -36,9 +45,10 @@ export function buildSubscriptionFetchCallbacks(transport: ReturnType<typeof cre
         errorInfo: imported.errorInfo, publicReason: imported.publicReason };
     },
     async fetchUrlUserInfo(source) {
-      if (!source.userinfoUrl) return undefined;
+      const url = providerUserInfoUrl(source);
+      if (!url) return undefined;
       transport.budget.throwIfDenied();
-      const result = await transport.fetchText({ url: source.userinfoUrl,
+      const result = await transport.fetchText({ url,
         userAgent: source.userinfoUserAgent?.trim() || SUBSCRIPTION_IMPORT_USER_AGENTS[0],
         purpose: "userinfo", timeoutMs: USERINFO_TIMEOUT_MS, maxBytes: USERINFO_MAX_BYTES });
       return result.ok ? result.headers : undefined;
@@ -54,7 +64,11 @@ export function buildSubscriptionFetchCallbacks(transport: ReturnType<typeof cre
  * @throws 回调或 Clash 配置构建抛出的异常原样传播，不会提交刷新结果。
  */
 export async function prepareSubscriptionRefresh(secrets: SubscriptionSecrets, callbacks: SubscriptionFetchCallbacks) {
-  const snapshot = await refreshNodeSnapshot({ config: secrets.config, urls: secrets.urls, storedNodes: secrets.nodes, ...callbacks });
+  const snapshot = await refreshNodeSnapshot({
+    config: secrets.config, urls: secrets.urls, storedNodes: secrets.nodes, ...callbacks,
+    shouldPropagateUserInfoError: (error) =>
+      error instanceof ExternalFetchBudgetExceededError || error instanceof SubscriptionCronLeaseLostError,
+  });
   const refreshResult = prepareRefreshCacheSnapshot({ config: secrets.config, snapshot, maxNodesPerSubscription: MAX_NODES_PER_SUBSCRIPTION });
   if (refreshResult.ok) {
     // 配置构建仍会校验基础 YAML 和分组监听；仅公开下载需要序列化输出。
@@ -102,7 +116,7 @@ export function replaySubscriptionRefreshCallbacks(checkpoint: RefreshCheckpoint
       return result;
     },
     async fetchUrlUserInfo(source) {
-      if (!source.userinfoUrl) return undefined;
+      if (!providerUserInfoUrl(source)) return undefined;
       if (userInfo.has(source.id)) return userInfo.get(source.id) ?? undefined;
       await maintainLease();
       if (budget.remaining < MAX_FETCHES_PER_REQUEST) throw new ExternalFetchBudgetExceededError();

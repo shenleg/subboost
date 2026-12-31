@@ -381,7 +381,10 @@ it("尊重批次和 fetch 限制，并以 20 次预算完成流量补取及后�
   const headers = await initialize(fixture);
   const source = "https://source.example/content";
   const first = await create(fixture, headers, "流量补取", [source],
-    { config: { sources: [{ id: "cron", type: "url", content: source, userinfoUrl: "https://source.example/info" }] } });
+    { config: { sources: [
+      { id: "cron", type: "url", content: source, userinfoUrl: "https://source.example/info" },
+      { id: "provider", type: "url", content: "https://source.example/provider", useProxyProviders: true, userinfoUserAgent: "provider-agent" },
+    ] } });
   now++;
   const second = await create(fixture, headers, "静态订阅", []);
   now += tick;
@@ -396,8 +399,8 @@ it("尊重批次和 fetch 限制，并以 20 次预算完成流量补取及后�
   expect(await read(fixture, headers, second)).toMatchObject({ lastUpdatedAt: new Date(now).toISOString() });
   expect(calls).toHaveLength(0);
   await fixture.scheduled(configuredSchedule(subscriptionCron));
-  expect(calls).toEqual(Array(4).fill("HEAD /info"));
-  expect(await read(fixture, headers, first)).toMatchObject({ lastUpdatedAt: new Date(now).toISOString(), subscriptionInfo: { total: expect.any(Number) } });
+  expect(calls).toEqual(Array(4).fill("HEAD /provider"));
+  expect(await read(fixture, headers, first)).toMatchObject({ lastUpdatedAt: new Date(now).toISOString(), subscriptionInfo: { total: 8192 } });
 });
 
 /** 续租覆盖原到期点；续期不需要跨请求共享内存或真实等待一分钟。 */
